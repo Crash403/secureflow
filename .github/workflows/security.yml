@@ -1,0 +1,180 @@
+name: Security Pipeline
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+
+  secrets-scan:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth:
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: detect --source . --report-format json --report-path gitleaks-report.json --exit-code 0
+
+      - name: Upload Gitleaks report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+
+  dependency-scan:
+    name: Dependency scan (OWASP)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run OWASP Dependency-Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: "devsecops-demo"
+          path: "."
+          format: "JSON"
+          out: "dependency-check-report"
+          args: >
+            --enableRetired
+            --failOnCVSS 7
+
+      - name: Upload Dependency-Check report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-check-report
+          path: dependency-check-report/
+
+  static-analysis:
+    name: Static analysis (Semgrep)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        run: |
+          semgrep ci \
+            --config p/python \
+            --config p/secrets \
+            --config p/owasp-top-ten \
+            --json \
+            --output semgrep-report.json \
+            --no-suppress-errors || true
+
+      - name: Upload Semgrep report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+
+  security-gate:
+    name: Security gate
+    runs-on: ubuntu-latest
+    needs: [secrets-scan, dependency-scan, static-analysis]
+    if: always()
+    permissions:
+      pull-requests: write
+
+    steps:
+      - name: Download all reports
+        uses: actions/download-artifact@v4
+        with:
+          path: reports/
+
+      - name: Evaluate findings and post summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            let summary = [];
+            let failPipeline = false;
+
+            // --- Parse Gitleaks report ---
+            const gitleaksPath = 'reports/gitleaks-report/gitleaks-report.json';
+            if (fs.existsSync(gitleaksPath)) {
+              const raw = fs.readFileSync(gitleaksPath, 'utf8');
+              const findings = raw.trim() === 'null' || raw.trim() === '' ? [] : JSON.parse(raw);
+              const count = Array.isArray(findings) ? findings.length : 0;
+              if (count > 0) {
+                failPipeline = true;
+                summary.push(`**Secrets scan:** ${count} secret(s) found`);
+                findings.forEach(f => summary.push(`  - \`${f.RuleID}\` in \`${f.File}\` (line ${f.StartLine})`));
+              } else {
+                summary.push('**Secrets scan:** No secrets found');
+              }
+            }
+
+            // --- Parse Semgrep report ---
+            const semgrepPath = 'reports/semgrep-report/semgrep-report.json';
+            if (fs.existsSync(semgrepPath)) {
+              const semgrep = JSON.parse(fs.readFileSync(semgrepPath, 'utf8'));
+              const results = semgrep.results || [];
+              const high = results.filter(r => ['ERROR', 'WARNING'].includes(r.extra?.severity));
+              if (high.length > 0) {
+                failPipeline = true;
+                summary.push(`**Static analysis:** ${high.length} issue(s) found`);
+                high.forEach(r => summary.push(`  - \`${r.check_id}\` in \`${r.path}\` (line ${r.start.line})`));
+              } else {
+                summary.push('**Static analysis:** No issues found');
+              }
+            }
+
+            // --- Parse OWASP Dependency-Check report ---
+            const depFiles = fs.readdirSync('reports/dependency-check-report/').filter(f => f.endsWith('.json'));
+            if (depFiles.length > 0) {
+              const dep = JSON.parse(fs.readFileSync(`reports/dependency-check-report/${depFiles[0]}`, 'utf8'));
+              const vulnDeps = (dep.dependencies || []).filter(d => d.vulnerabilities && d.vulnerabilities.length > 0);
+              const criticalOrHigh = vulnDeps.flatMap(d => d.vulnerabilities.filter(v => v.cvssv3?.baseScore >= 7.0));
+              if (criticalOrHigh.length > 0) {
+                failPipeline = true;
+                summary.push(`**Dependency scan:** ${criticalOrHigh.length} HIGH/CRITICAL CVE(s) found`);
+                criticalOrHigh.forEach(v => summary.push(`  - ${v.name} (CVSS ${v.cvssv3.baseScore}): ${v.description.slice(0, 80)}...`));
+              } else {
+                summary.push('**Dependency scan:** No HIGH/CRITICAL CVEs found');
+              }
+            }
+
+            // --- Post PR comment if this is a pull request ---
+            if (context.eventName === 'pull_request') {
+              const icon = failPipeline ? '❌' : '✅';
+              const body = [
+                `## ${icon} Security scan results`,
+                '',
+                ...summary,
+                '',
+                failPipeline
+                  ? '_Pipeline failed. Fix the issues above before merging._'
+                  : '_All scans passed. Safe to merge._'
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body
+              });
+            }
+
+            // --- Fail the workflow if issues were found ---
+            if (failPipeline) {
+              core.setFailed('Security gate failed. See report above for details.');
+            } else {
+              console.log('Security gate passed. All scans clean.');
+            }
